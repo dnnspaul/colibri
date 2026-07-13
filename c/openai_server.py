@@ -237,7 +237,7 @@ def _coerce_arg(value, declared):
     return parsed
 
 
-def parse_tool_calls(reply, tools=None):
+def parse_tool_calls(reply, tools=None, parallel=True):
     """Return (content, tool_calls). Strict GLM parse; optional de-mangler (COLI_TOOL_SALVAGE=1)
     rescues malformed int4 output by mapping a lone payload onto the tool's primary parameter."""
     param_order = _tool_param_order(tools)
@@ -267,6 +267,9 @@ def parse_tool_calls(reply, tools=None):
                 salvaged.append(name)
         calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                       "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+    if not parallel and len(calls) > 1:
+        # parallel_tool_calls=false: the contract allows at most one call per turn.
+        calls = calls[:1]
     text = _BOX_RE.sub("", reply)
     if THINK_CLOSE in text:
         text = text.split(THINK_CLOSE, 1)[1]
@@ -280,11 +283,63 @@ def parse_tool_calls(reply, tools=None):
     return text.strip(), calls
 
 
+def _order_tool_results(messages):
+    """Bind `tool` messages to the assistant's tool_calls by `tool_call_id`, not by position.
+
+    GLM's template renders tool results as a positional run of <tool_response> blocks, so the
+    model associates the Nth result with the Nth call. The OpenAI contract binds them by
+    `tool_call_id` instead and does not require the client to preserve order -- so a client
+    returning results out of order silently got them mis-attributed (a weather result answering
+    a get_time call). Reorder each consecutive run of tool messages to match the ids emitted by
+    the preceding assistant message, and reject ids that do not correspond to a pending call."""
+    out = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        if not (isinstance(message, dict) and message.get("role") == "tool"):
+            out.append(message)
+            index += 1
+            continue
+        run = []
+        while index < len(messages) and isinstance(messages[index], dict) \
+                and messages[index].get("role") == "tool":
+            run.append(messages[index])
+            index += 1
+        # ids requested by the most recent assistant turn that carried tool_calls
+        wanted = []
+        for prev in reversed(out):
+            if isinstance(prev, dict) and prev.get("role") == "assistant" and prev.get("tool_calls"):
+                wanted = [tc.get("id") for tc in prev["tool_calls"] if isinstance(tc, dict)]
+                break
+        by_id = {}
+        untagged = []
+        for message in run:
+            call_id = message.get("tool_call_id")
+            if call_id is None:
+                untagged.append(message)
+            elif call_id in wanted:
+                by_id[call_id] = message
+            else:
+                raise APIError(400, f"`tool_call_id` {call_id!r} does not match any pending tool call.",
+                               "tool_call_id", "invalid_value")
+        if by_id and untagged:
+            raise APIError(400, "Tool results must either all carry `tool_call_id` or none of them.",
+                           "tool_call_id", "invalid_value")
+        if by_id:
+            ordered = [by_id[i] for i in wanted if i in by_id]
+            ordered += [m for m in run if m not in ordered]
+            out.extend(ordered)
+        else:
+            out.extend(untagged)                     # legacy/lenient: no ids, keep client order
+    return out
+
+
 def render_chat(messages, enable_thinking=False, reasoning_effort=None, tools=None,
-                tool_choice=None):
+                tool_choice=None, parallel=True):
     """Render the text-only subset of the official GLM-5.2 chat template."""
     if not isinstance(messages, list) or not messages:
         raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    messages = _order_tool_results(messages)
     prompt = ["[gMASK]<sop>"]
     if enable_thinking:
         effort = "High" if reasoning_effort == "high" else "Max"
@@ -317,6 +372,8 @@ def render_chat(messages, enable_thinking=False, reasoning_effort=None, tools=No
             prompt.append(f"\n\nYou must call the function `{forced}`. Do not answer directly.")
         elif tool_choice == "required":
             prompt.append("\n\nYou must call one of the functions above. Do not answer directly.")
+        if parallel is False:
+            prompt.append("\n\nCall at most one function.")
     prev_tool = False
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
@@ -349,6 +406,7 @@ def render_chat(messages, enable_thinking=False, reasoning_effort=None, tools=No
             if not prev_tool:                       # one <|observation|> per consecutive tool run
                 prompt.append("<|observation|>")
             prompt.append(TR_OPEN + content_text(message.get("content"), f"messages.{index}.content") + TR_CLOSE)
+            # (ordering of a consecutive tool run is fixed up by _order_tool_results below)
         else:
             raise APIError(400, f"Unsupported message role: {role!r}.",
                            f"messages.{index}.role", "unsupported_role")
@@ -362,6 +420,17 @@ def generation_options(body, limit):
     if body.get("n", 1) != 1:
         raise APIError(400, "Colibri currently supports `n=1` only.", "n", "unsupported_value")
     # `tools`/`functions` are handled by render_chat (declaration) + parse_tool_calls (output).
+    parallel = body.get("parallel_tool_calls")
+    if parallel is not None and not isinstance(parallel, bool):
+        raise APIError(400, "`parallel_tool_calls` must be a boolean.",
+                       "parallel_tool_calls", "invalid_value")
+    for tool in (body.get("tools") or body.get("functions") or []):
+        fn = tool.get("function", tool) if isinstance(tool, dict) else {}
+        if fn.get("strict"):
+            # Structured-output guarantees are not implemented. Say so, rather than
+            # silently dropping the field and returning unvalidated arguments.
+            raise APIError(400, "`strict` tool schemas are not supported yet.",
+                           "tools.function.strict", "unsupported_parameter")
     choice = body.get("tool_choice")
     if choice is not None:
         if isinstance(choice, str):
@@ -754,6 +823,7 @@ class APIHandler(BaseHTTPRequestHandler):
         tools = (body.get("tools") or body.get("functions") or None) if chat else None
         if body.get("tool_choice") == "none":
             tools = None          # client forbade tools: never surface tool_calls
+        parallel = body.get("parallel_tool_calls", True)
         cache_slot = body.get("cache_slot")
         if (cache_slot is not None and
                 (isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or
@@ -783,7 +853,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 text = "".join(output)
                 length_finish = "length" if stats["length_limited"] else "stop"
                 if chat and tools:
-                    content, calls = parse_tool_calls(text, tools)
+                    content, calls = parse_tool_calls(text, tools, parallel)
                     message = {"role": "assistant", "content": content or None, "refusal": None}
                     if calls:
                         message["tool_calls"] = calls
@@ -889,7 +959,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     lambda: not connected)
                 if not sp["tool"] and sp["buf"]:
                     emit(sp["buf"])                     # no tool call happened: flush held tail
-                _content, calls = parse_tool_calls("".join(raw), tools)
+                _content, calls = parse_tool_calls("".join(raw), tools, parallel)
                 for i, tc in enumerate(calls):
                     event([{"index": 0, "delta": {"tool_calls": [{"index": i, "id": tc["id"],
                              "type": "function", "function": {"name": tc["function"]["name"],
@@ -955,7 +1025,8 @@ class APIHandler(BaseHTTPRequestHandler):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
         tools = body.get("tools") or body.get("functions") or None
         prompt = render_chat(body.get("messages"), enable_thinking, reasoning_effort, tools,
-                             body.get("tool_choice"))
+                             body.get("tool_choice"),
+                             body.get("parallel_tool_calls", True))
         self.generation(body, prompt, request_id, True)
 
     def completion(self, body, request_id):

@@ -616,5 +616,79 @@ class ToolChoiceTest(unittest.TestCase):
             generation_options({"messages": [], "tool_choice": "required"}, 128)
 
 
+
+class ToolResultBindingTest(unittest.TestCase):
+    """OpenAI binds tool results to calls by `tool_call_id`; GLM's template renders them as a
+    positional run. Returning results out of order (which the contract permits) used to
+    mis-attribute them silently."""
+
+    CALLS = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "call_W", "type": "function",
+         "function": {"name": "get_weather", "arguments": "{}"}},
+        {"id": "call_T", "type": "function",
+         "function": {"name": "get_time", "arguments": "{}"}}]}
+
+    def test_results_returned_out_of_order_are_reordered_by_id(self):
+        prompt = render_chat([
+            {"role": "user", "content": "weather and time?"},
+            self.CALLS,
+            {"role": "tool", "tool_call_id": "call_T", "content": "14:05"},
+            {"role": "tool", "tool_call_id": "call_W", "content": "22C"},
+        ])
+        tail = prompt[prompt.index("<|observation|>"):]
+        self.assertLess(tail.index("22C"), tail.index("14:05"))   # weather first, matching call order
+
+    def test_unknown_tool_call_id_is_rejected(self):
+        with self.assertRaises(APIError):
+            render_chat([
+                {"role": "user", "content": "x"},
+                self.CALLS,
+                {"role": "tool", "tool_call_id": "call_NOPE", "content": "?"},
+            ])
+
+    def test_untagged_results_keep_client_order(self):
+        prompt = render_chat([
+            {"role": "user", "content": "x"},
+            self.CALLS,
+            {"role": "tool", "content": "first"},
+            {"role": "tool", "content": "second"},
+        ])
+        tail = prompt[prompt.index("<|observation|>"):]
+        self.assertLess(tail.index("first"), tail.index("second"))
+
+
+class ParallelToolCallsTest(unittest.TestCase):
+    TWO = ("<tool_call>get_weather<arg_key>city</arg_key><arg_value>Berlin</arg_value></tool_call>"
+           "<tool_call>get_time<arg_key>city</arg_key><arg_value>Berlin</arg_value></tool_call>")
+
+    def test_default_allows_parallel_calls(self):
+        _, calls = parse_tool_calls(self.TWO, None)
+        self.assertEqual(len(calls), 2)
+
+    def test_false_yields_at_most_one_call(self):
+        _, calls = parse_tool_calls(self.TWO, None, parallel=False)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "get_weather")
+
+    def test_false_instructs_the_model(self):
+        prompt = render_chat([{"role": "user", "content": "hi"}], tools=ORDER_TOOL, parallel=False)
+        self.assertIn("Call at most one function", prompt)
+
+    def test_rejects_non_boolean(self):
+        with self.assertRaises(APIError):
+            generation_options({"messages": [], "parallel_tool_calls": "yes"}, 128)
+
+
+class StrictSchemaTest(unittest.TestCase):
+    def test_strict_tool_is_rejected_rather_than_silently_ignored(self):
+        tools = [{"type": "function", "function": {
+            "name": "f", "strict": True, "parameters": {"type": "object", "properties": {}}}}]
+        with self.assertRaises(APIError):
+            generation_options({"messages": [], "tools": tools}, 128)
+
+    def test_non_strict_tool_is_accepted(self):
+        generation_options({"messages": [], "tools": ORDER_TOOL}, 128)
+
+
 if __name__ == "__main__":
     unittest.main()
