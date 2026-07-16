@@ -54,6 +54,10 @@ Format: `VAR` — default — effect.
 | `PILOT` | `0` (off) | Router-piloted cross-layer expert prefetch. |
 | `PILOT_REAL` | `0` (off) | Value-preserving real cross-layer prefetch loads (`PILOT_REAL=1` opts in). |
 | `PILOT_K` | `6` if `PILOT_REAL` else `8` | Number of experts the pilot prefetches per step. |
+| `TOKPRED` | `0` (off) | MTP-guided cross-token expert prefetch (#333). An online `(layer, token)→top-K` routing table turns the draft's future token identities into per-layer expert predictions, real-loaded via the pilot worker before the verify forward. Implies `PILOT_REAL` internally. Output is byte-identical to off by design (hints only). |
+| `TOKPRED_DRY` | `0` (off) | `TOKPRED` in stats-only mode: predict + score against true routing, no enqueue, no worker, zero behavioral side effects (#333). Implies `TOKPRED`; if both set, DRY wins. |
+| `TOKPRED_K` | `c->topk` | Cap on predicted experts enqueued per `(layer, position)` (max 8) (#333). |
+| `TOKPRED_CAP` | `1<<21` | Hash-table capacity, rounded up to a power of two (#333). |
 | `CACHE_ROUTE` | `0` (off) | Opt-in max-rank cache-aware MoE routing (pin∪LRU prefer within top-M). See [CACHE_ROUTE.md](CACHE_ROUTE.md). |
 | `ROUTE_J` | `2` | Sacred top ranks always taken when `CACHE_ROUTE=1`. |
 | `ROUTE_M` | `12` | Max-rank window for resident preference when `CACHE_ROUTE=1`. |

@@ -1263,6 +1263,27 @@ static _Atomic int g_cur_moe_layer=-1;   /* massimo layer moe in cui il MAIN e' 
 static int g_pilot_inflight[256];        /* protected by g_pilot_mx; URING can load a layer concurrently */
 static _Atomic long g_pilot_loads=0;     /* load cross-layer VERI completati (banda spesa) */
 static _Atomic long g_pilot_drops=0;     /* predizioni scartate perche' il main possiede gia' il layer */
+/* TOKPRED (#333, MTP-guided expert prefetching): the MTP draft gives us the IDENTITY of
+ * the next 1+G batch tokens before their forward runs. An online (layer, token) -> last
+ * observed top-K routing table converts identities into expert predictions; at the start
+ * of each decode verify pass the predicted non-resident experts of ALL sparse layers are
+ * enqueued into the pilot ring (real RAM loads, same worker + same safety invariants as
+ * PILOT_REAL). Overlap window = the whole forward pass instead of PILOT's single layer.
+ * Predictor quality is scored against the true routing (footer). Hints only: output is
+ * byte-identical with the feature on or off. Paper context in issue #333. */
+static int g_tokpred=0, g_tokpred_dry=0, g_tokpred_k=0;
+#define TP_KMAX 8
+#define TP_LMAX 160
+static uint32_t tp_cap=0, tp_mask=0;     /* power-of-two hash size / mask */
+static uint32_t *tp_key=NULL;            /* layer*vocab+token+1; 0 = empty */
+static int16_t  *tp_ids=NULL;            /* [tp_cap][TP_KMAX], -1 padded */
+static const int *g_tp_ids=NULL;         /* batch token ids of the forward in flight */
+static int g_tp_S=0;                     /*   (set by step()/step_all(); NULL = unknown) */
+static int16_t tp_pass_pred[8][TP_LMAX][TP_KMAX]; /* this pass's predictions, per (pos,layer) */
+static signed char tp_pass_np[8][TP_LMAX];        /* how many predicted (0 = none/scored) */
+static int64_t tp_hit=0, tp_tot=0;       /* true routed slots covered by prediction */
+static int64_t tp_cov=0, tp_nocov=0;     /* (layer,pos) lookups with/without a table entry */
+static int64_t tp_res=0, tp_enq=0;       /* predicted already-resident / enqueued to ring */
 /* sceglie il formato da `bits`: >=16 f32, 5..8 int8, <=4 int4-packed */
 static void qt_alloc(QT *t, int O, int I, int bits){
     t->O=O; t->I=I; t->qf=NULL; t->q8=NULL; t->q4=NULL; t->s=NULL;
@@ -2771,6 +2792,45 @@ static int expert_is_resident(Model *m, int layer, int eid){
     return 0;
 }
 
+/* TOKPRED table: open addressing, 8-probe window, overwrite-oldest-in-window on conflict
+ * (it is a recency cache, not an exact map — losing an entry only costs a prediction). */
+static void tp_init(Model *m){
+    if(tp_key) return;
+    uint32_t cap = getenv("TOKPRED_CAP")?(uint32_t)strtoul(getenv("TOKPRED_CAP"),NULL,10):(1u<<21);
+    if(cap<1024) cap=1024;
+    while(cap & (cap-1)) cap += cap & (~cap+1);   /* round up to power of two */
+    tp_cap=cap; tp_mask=cap-1;
+    tp_key=calloc(cap,sizeof(uint32_t));
+    tp_ids=malloc((size_t)cap*TP_KMAX*sizeof(int16_t));
+    if(!tp_key||!tp_ids){ fprintf(stderr,"[TOKPRED] OOM (cap=%u): disabled\n",cap);
+        free(tp_key); free(tp_ids); tp_key=NULL; tp_ids=NULL; g_tokpred=0; g_tokpred_dry=0; return; }
+    (void)m;
+}
+static inline uint32_t tp_slot(uint32_t key){ return (key*2654435761u)&tp_mask; }
+static void tp_update(Model *m, int layer, int tok, const int *idx, int Ke){
+    if(!tp_key){ tp_init(m); if(!tp_key) return; }
+    if(tok<0 || Ke<1) return;
+    uint32_t key=(uint32_t)((int64_t)layer*m->c.vocab + tok) + 1u;
+    uint32_t s0=tp_slot(key), use=s0;
+    for(int p=0;p<8;p++){ uint32_t s=(s0+p)&tp_mask;
+        if(tp_key[s]==key || tp_key[s]==0){ use=s; break; } }
+    tp_key[use]=key;
+    int16_t *v=tp_ids+(size_t)use*TP_KMAX;
+    int n = Ke<TP_KMAX?Ke:TP_KMAX;
+    for(int k=0;k<n;k++) v[k]=(int16_t)idx[k];
+    for(int k=n;k<TP_KMAX;k++) v[k]=-1;
+}
+static int tp_lookup(Model *m, int layer, int tok, const int16_t **out){
+    if(!tp_key || tok<0) return 0;
+    uint32_t key=(uint32_t)((int64_t)layer*m->c.vocab + tok) + 1u;
+    uint32_t s0=tp_slot(key);
+    for(int p=0;p<8;p++){ uint32_t s=(s0+p)&tp_mask;
+        if(tp_key[s]==0) return 0;
+        if(tp_key[s]==key){ const int16_t *v=tp_ids+(size_t)s*TP_KMAX;
+            int n=0; while(n<TP_KMAX && v[n]>=0) n++;
+            *out=v; return n; } }
+    return 0;
+}
 static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out, int with_shared){
     if(g_pilot_real){   /* barriera cross-layer: prendi possesso di QUESTO layer e aspetta
                          * l'eventuale load-pilota in volo sullo stesso layer (dopodiche' il
@@ -2962,6 +3022,23 @@ static void moe(Model *m, Layer *l, int layer, float *x, int S, float *out, int 
         }
     }
     m->enr[layer]=keff[S-1]; for(int kk=0;kk<keff[S-1];kk++) m->eroute[layer][kk]=idxs[(int64_t)(S-1)*K+kk];
+    /* TOKPRED (#333): score this pass's cross-token predictions against the true routing,
+     * then refresh the (layer, token)->top-K table with the truth. Main-grid layers only
+     * (the MTP layer at li==n_layers routes a different expert set) and only when the
+     * caller published the batch token ids (step/step_all; the ragged scheduler doesn't).
+     * Runs BEFORE the EXPERT_BUDGET filter so the table records the true router output.
+     * Main thread only — the worker never touches tp_*. */
+    if(g_tokpred && layer<c->n_layers && layer<TP_LMAX && g_tp_ids && S<=g_tp_S){
+        for(int s=0;s<S;s++){
+            if(s<8 && tp_pass_np[s][layer]>0){
+                int np2=tp_pass_np[s][layer];
+                for(int kk=0;kk<keff[s];kk++){ for(int z=0;z<np2;z++)
+                    if(tp_pass_pred[s][layer][z]==idxs[(int64_t)s*K+kk]){ tp_hit++; break; } }
+                tp_tot+=keff[s]; tp_pass_np[s][layer]=0;
+            }
+            tp_update(m, layer, g_tp_ids[s], idxs+(int64_t)s*K, keff[s]);
+        }
+    }
     /* ---- FASE B: union degli expert del batch ---- */
     int *uniq=malloc((size_t)E*sizeof(int)); int nu=0;
     unsigned char seen[E]; memset(seen,0,(size_t)E);
@@ -3667,6 +3744,68 @@ static void pilot_prefetch(Model *m, int lnext, const float *x, int S){
     if(can_two){ free(snrm); free(sg); free(su); free(sout); free(hc); }
 }
 
+/* TOKPRED (#333): called from spec_decode right before the verify forward, with the batch
+ * [next, d1..dG] the forward is about to run. Records predictions for scoring and (unless
+ * DRY) enqueues non-resident predicted experts of every sparse layer into the pilot ring.
+ * The worker's layer<=g_cur_moe_layer drop rule makes late predictions harmless: entries
+ * for layers the main thread already reached are discarded, never raced. */
+static void tokpred_prefetch(Model *m, const int *ids, int S){
+    Cfg *c=&m->c; int E=c->n_experts;
+    if(S<1 || S>8 || E>1024) return;
+    if(!tp_key){ tp_init(m); if(!tp_key) return; }
+    memset(tp_pass_np,0,sizeof(tp_pass_np));
+    int enq_on = !g_tokpred_dry;
+    if(enq_on){
+        if(!pilot_m){ pilot_m=m; pthread_t t; pthread_create(&t,NULL,pilot_worker,NULL); }
+        /* Take back layer ownership BEFORE enqueueing: the previous verify pass (and the
+         * MTP-layer moe inside mtp_draft) left g_cur_moe_layer at its last layer, and the
+         * idle worker would instantly drop everything we enqueue. All forwards are complete
+         * at this point in spec_decode (single scheduler), so this is the same reset
+         * layers_forward_rows performs at forward start, just earlier. */
+        pthread_mutex_lock(&g_pilot_mx);
+        atomic_store_explicit(&g_cur_moe_layer,-1,memory_order_release);
+        pthread_mutex_unlock(&g_pilot_mx);
+    }
+    int kcap = g_tokpred_k>0 ? g_tokpred_k : c->topk;
+    if(kcap>TP_KMAX) kcap=TP_KMAX;
+    unsigned char seen[1024];
+    for(int li=0; li<c->n_layers && li<TP_LMAX; li++){
+        if(!m->L[li].sparse) continue;
+        memset(seen,0,(size_t)E);
+        for(int s=0;s<S;s++){
+            const int16_t *pv=NULL;
+            int np2=tp_lookup(m,li,ids[s],&pv);
+            if(!np2){ tp_nocov++; continue; }
+            tp_cov++;
+            if(np2>TP_KMAX) np2=TP_KMAX;
+            for(int z=0;z<np2;z++) tp_pass_pred[s][li][z]=pv[z];
+            tp_pass_np[s][li]=(signed char)np2;
+            if(!enq_on) continue;
+            int kn = np2<kcap?np2:kcap;
+            for(int k=0;k<kn;k++){
+                int e=pv[k];
+                if(e<0||e>=E||seen[e]) continue;
+                seen[e]=1;
+                int found=0;                 /* same residency scan + locking as couple_prefetch */
+                pthread_mutex_lock(&g_pilot_mx);
+                ESlot *P=m->pin[li];
+                for(int z=0;z<m->npin[li] && !found;z++) if(P[z].eid==e) found=1;
+                ESlot *Sl=m->ecache[li];
+                for(int z=0;z<m->ecn[li] && !found;z++)
+                    if(Sl[z].eid==e || Sl[z].eid==-(e+2)) found=1;
+                pthread_mutex_unlock(&g_pilot_mx);
+                if(found){ tp_res++; continue; }
+                unsigned w=__atomic_load_n(&pilot_w,__ATOMIC_RELAXED);
+                if(w-__atomic_load_n(&pilot_r,__ATOMIC_ACQUIRE)<4096){
+                    pilot_q[w&4095].l=li; pilot_q[w&4095].e=e;
+                    __atomic_store_n(&pilot_w,w+1,__ATOMIC_RELEASE);
+                    tp_enq++;
+                }
+            }
+        }
+    }
+}
+
 /* forward di UN layer (usato dai 78 principali e dal layer MTP) */
 #ifdef COLI_CUDA
 /* Inc.2a — intero layer SPARSO residente sul device del layer. x_dev entra e resta;
@@ -3953,7 +4092,9 @@ static float *step(Model *m, const int *ids, int S, int pos_base){
     Cfg *c=&m->c; int D=c->hidden;
     float *x=falloc((int64_t)S*D);
     for(int s=0;s<S;s++) embed_row(m, ids[s], x+(int64_t)s*D);
+    g_tp_ids=ids; g_tp_S=S;
     layers_forward(m,x,S,pos_base);
+    g_tp_ids=NULL; g_tp_S=0;
     if(m->hlast) memcpy(m->hlast, x+(int64_t)(S-1)*D, D*sizeof(float));
     if(m->has_mtp && S>=2 && g_draft>0) mtp_absorb(m, ids+1, x, S-1, pos_base);
     float *last=falloc(D); rmsnorm(last, x+(int64_t)(S-1)*D, m->final_norm, D, c->eps);
@@ -3968,7 +4109,9 @@ static float *step_all(Model *m, const int *ids, int S, int pos_base){
     Cfg *c=&m->c; int D=c->hidden;
     float *x=falloc((int64_t)S*D);
     for(int s=0;s<S;s++) embed_row(m, ids[s], x+(int64_t)s*D);
+    g_tp_ids=ids; g_tp_S=S;
     layers_forward(m,x,S,pos_base);
+    g_tp_ids=NULL; g_tp_S=0;
     if(m->h_all) memcpy(m->h_all, x, (int64_t)S*D*sizeof(float));   /* hidden di TUTTE le pos (S<=64) */
     if(m->hlast) memcpy(m->hlast, x+(int64_t)(S-1)*D, D*sizeof(float));
     float *lo=falloc((int64_t)S*c->vocab), *row=falloc(D);
@@ -4331,6 +4474,7 @@ static int spec_decode(Model *m, int *all, int kv, int n_new, int eos, float *lo
         if(g<0) g=0;
         if(gsrc==1) g_gr_prop+=(uint64_t)g;
         int S=1+g; int batch[64]; batch[0]=next; memcpy(batch+1,draft,g*sizeof(int));
+        if(g_tokpred) tokpred_prefetch(m,batch,S);   /* TOKPRED (#333): cross-token prefetch */
         double tf0=g_prof?now_s():0;
         float *lo=step_all(m,batch,S,kv); m->n_fw++;
         if(g_prof) prof_lat(now_s()-tf0);
@@ -4679,6 +4823,14 @@ static void run_text(Model *m, const char *snap, const char *prompt, int ngen){
         (long)atomic_load_explicit(&g_pilot_loads,memory_order_relaxed),
         (long)atomic_load_explicit(&g_pilot_drops,memory_order_relaxed), g_pilot_k);
     if(g_pilot_two) printf("PILOT_TWO: two-step shared-expert-corrected prefetch active (3 extra matmuls/prediction)\n");
+    if(g_tokpred) printf("TOKPRED%s: hit %.1f%% (%lld/%lld) | coverage %.1f%% (%lld/%lld) | "
+        "predicted-already-resident %lld | enqueued %lld (worker: %ld loads, %ld drops)\n",
+        g_tokpred_dry?" (dry)":"",
+        tp_tot?100.0*tp_hit/tp_tot:0.0,(long long)tp_hit,(long long)tp_tot,
+        (tp_cov+tp_nocov)?100.0*tp_cov/(tp_cov+tp_nocov):0.0,(long long)tp_cov,(long long)(tp_cov+tp_nocov),
+        (long long)tp_res,(long long)tp_enq,
+        (long)atomic_load_explicit(&g_pilot_loads,memory_order_relaxed),
+        (long)atomic_load_explicit(&g_pilot_drops,memory_order_relaxed));
     if(g_looka){
         const char *nm[4]={"previous token (=SPEC prefetch)","layer input, skip attention","next layer (PILOT, stale)","next layer (two-step, shared-expert)"};
         printf("LOOKAHEAD routing — recall of true experts in predicted top-8:\n");
@@ -6094,6 +6246,13 @@ int main(int argc, char **argv){
     if(g_pilot_real) g_pilot=1;                           /* PILOT_REAL implica il pilota attivo */
     g_pilot_two = getenv("PILOT_TWO")?atoi(getenv("PILOT_TWO")):0; /* 1 = two-step: shared-expert-corrected router prediction (+2.3% recall, 3 extra matmuls) */
     if(g_pilot_two) g_pilot=1;                            /* PILOT_TWO implies PILOT active */
+    g_tokpred = getenv("TOKPRED")?atoi(getenv("TOKPRED")):0;          /* #333 cross-token prefetch */
+    g_tokpred_dry = getenv("TOKPRED_DRY")?atoi(getenv("TOKPRED_DRY")):0;
+    if(g_tokpred_dry) g_tokpred=1;                                    /* DRY implies stats on */
+    if(g_tokpred && !g_tokpred_dry) g_pilot_real=1;                   /* worker + moe barrier +
+        per-forward ownership reset; deliberately does NOT set g_pilot — no cross-layer
+        pilot predictions unless the user asks for them */
+    if(getenv("TOKPRED_K")) g_tokpred_k=atoi(getenv("TOKPRED_K"));
     /* Default K: hint-only PILOT keeps 8 (WILLNEED hints are free, no eviction).
      * Under PILOT_REAL the speculative loads are REAL and create LRU eviction
      * pressure, so at ~28% mispredict a large K thrashes the cache — default to 6
@@ -6381,6 +6540,14 @@ int main(int argc, char **argv){
         m.gpu_expert_count,m.gpu_expert_bytes/1e9,(unsigned long long)m.gpu_expert_calls);
     if(g_cuda_enabled) cuda_stats_print();
 #endif
+    if(g_tokpred) printf("TOKPRED%s: hit %.1f%% (%lld/%lld) | coverage %.1f%% (%lld/%lld) | "
+        "predicted-already-resident %lld | enqueued %lld (worker: %ld loads, %ld drops)\n",
+        g_tokpred_dry?" (dry)":"",
+        tp_tot?100.0*tp_hit/tp_tot:0.0,(long long)tp_hit,(long long)tp_tot,
+        (tp_cov+tp_nocov)?100.0*tp_cov/(tp_cov+tp_nocov):0.0,(long long)tp_cov,(long long)(tp_cov+tp_nocov),
+        (long long)tp_res,(long long)tp_enq,
+        (long)atomic_load_explicit(&g_pilot_loads,memory_order_relaxed),
+        (long)atomic_load_explicit(&g_pilot_drops,memory_order_relaxed));
     if(g_looka){
         const char *nm[4]={"previous token (=SPEC prefetch)","layer input, skip attention","next layer (PILOT, stale)","next layer (two-step, shared-expert)"};
         printf("LOOKAHEAD routing — recall of true experts in predicted top-8:\n");
